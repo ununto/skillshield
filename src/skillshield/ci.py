@@ -60,6 +60,19 @@ def _rank(level: str) -> int:
     return LEVELS.index(level) if level in LEVELS else -1
 
 
+def _effective_level(result: SkillScanResult) -> str:
+    """Risk level for reporting, considering findings even on unreadable files.
+
+    An unreadable file with no findings does not raise the overall level.
+    An unreadable file with findings uses the highest severity among those findings.
+    """
+    if result.risk_level != "ERROR":
+        return result.risk_level
+    if not result.findings:
+        return "SAFE"
+    return max((f.severity.value for f in result.findings), key=_rank)
+
+
 def _normalised(path: Path) -> Path:
     """A stable identity for a path, without changing the path used to read it."""
     try:
@@ -169,11 +182,11 @@ def decide(results: list[SkillScanResult], missing: list[str], fail_on: str | No
 
 
 def highest_level(results: list[SkillScanResult]) -> str:
-    """The most severe risk level among the results that were read."""
-    read = [r for r in results if r.risk_level != "ERROR"]
-    if not read:
+    """The most severe risk level among the results, including findings on unreadable files."""
+    levels = [_effective_level(r) for r in results]
+    if not levels:
         return "SAFE"
-    return max((r.risk_level for r in read), key=_rank)
+    return max(levels, key=_rank)
 
 
 def _in_tooling_dir(name: str, workspace: Path) -> bool:
@@ -214,7 +227,8 @@ def summary_markdown(
     """A Markdown summary of the scan, for the GitHub job summary."""
     verdict = {0: "Passed", 1: "Failed", 2: "Error"}[exit_code]
     threshold = fail_on or "never"
-    flagged = [r for r in results if r.risk_level not in ("SAFE", "ERROR")]
+    # Flagged includes unreadable files that still produced findings.
+    flagged = [r for r in results if _effective_level(r) not in ("SAFE",)]
     errors = [r for r in results if r.risk_level == "ERROR"]
     unscanned = unscanned or []
     lines = [
@@ -233,16 +247,24 @@ def summary_markdown(
     ]
     if flagged:
         lines += ["| File | Risk | Score | Findings |", "|---|---|---|---|"]
-        ordered = sorted(flagged, key=lambda r: (-_rank(r.risk_level), r.skill_name))
+        ordered = sorted(flagged, key=lambda r: (-_rank(_effective_level(r)), r.skill_name))
         for r in ordered[:MAX_FLAGGED_LISTED]:
             ids = ", ".join(f.rule_id for f in r.findings)
-            lines.append(f"| `{r.skill_name}` | {r.risk_level} | {r.risk_score:.0f} | {ids} |")
+            level = _effective_level(r)
+            score = r.risk_score if r.risk_level != "ERROR" else max((f.severity.value for f in r.findings), default="SAFE")
+            # Use a placeholder score for ERROR files; the original risk_score is for readable content.
+            display_score = r.risk_score if r.risk_level != "ERROR" else 0
+            lines.append(f"| `{r.skill_name}` | {level} | {display_score:.0f} | {ids} |")
         omitted_flagged = len(ordered) - MAX_FLAGGED_LISTED
         if omitted_flagged > 0:
             lines.append(f"| ... and {omitted_flagged} more, not listed here | | | |")
         lines.append("")
     for r in errors[:MAX_ERRORS_LISTED]:
-        lines.append(f"- Could not read `{r.skill_name}`: {r.error}")
+        note = ""
+        if r.findings:
+            ids = ", ".join(f.rule_id for f in r.findings)
+            note = f" (findings: {ids})"
+        lines.append(f"- Could not read `{r.skill_name}`: {r.error}{note}")
     omitted_errors = len(errors) - MAX_ERRORS_LISTED
     if omitted_errors > 0:
         lines.append(f"- ... and {omitted_errors} more, not listed here")
@@ -277,7 +299,7 @@ def console_report(
     # Annotate the worst files first, in the order the summary lists them, so a
     # bounded log never spends its slots on the mildest findings.
     ordered = sorted(
-        results, key=lambda r: (r.risk_level != "ERROR", -_rank(r.risk_level), r.skill_name)
+        results, key=lambda r: (r.risk_level != "ERROR", -_rank(_effective_level(r)), r.skill_name)
     )
     for r in ordered:
         if r.risk_level == "ERROR":
@@ -287,6 +309,19 @@ def console_report(
             lines.append(
                 f"::error file={r.skill_name}::SkillShield could not read this file: {r.error}"
             )
+            # Also annotate findings on the unreadable file.
+            if r.findings and annotated < MAX_FLAGGED_LISTED:
+                annotated += 1
+                ids = ", ".join(f"{f.rule_id} {f.name}" for f in r.findings)
+                note = missing_source_note(r)
+                if note:
+                    ids = f"{ids}; {note}"
+                level = _effective_level(r)
+                kind = "error" if level in ("HIGH", "CRITICAL") else "warning"
+                line = r.findings[0].line_numbers[0] if r.findings[0].line_numbers else 1
+                lines.append(
+                    f"::{kind} file={r.skill_name},line={line},title=SkillShield {level}::{ids}"
+                )
         elif r.risk_level != "SAFE":
             if annotated >= MAX_FLAGGED_LISTED:
                 continue
@@ -301,7 +336,7 @@ def console_report(
             lines.append(
                 f"::{kind} file={r.skill_name},line={line},title=SkillShield {level}::{ids}"
             )
-    flagged_total = sum(1 for r in results if r.risk_level not in ("SAFE", "ERROR"))
+    flagged_total = sum(1 for r in results if _effective_level(r) != "SAFE")
     if flagged_total > annotated:
         lines.append(
             f"::warning::SkillShield flagged {flagged_total} file(s); the {annotated} worst "
@@ -381,7 +416,7 @@ def run(env: dict[str, str]) -> int:
         "a",
     )
 
-    flagged = sum(1 for r in results if r.risk_level not in ("SAFE", "ERROR"))
+    flagged = sum(1 for r in results if _effective_level(r) != "SAFE")
     outputs = {
         "risk-level": highest_level(results),
         "scanned": str(len(results)),
